@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"sync"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -221,7 +222,11 @@ func copyInto(obj runtime.Object, out client.Object) error {
 func (c *Client) updateCache(ctx context.Context, key string, watcher watch.Interface) {
 	logger := log.FromContext(ctx).WithName("narrowcache").V(1) // Debug logs only for this method
 	for watchEvent := range watcher.ResultChan() {
-		logger.WithValues("key", key, "event type", watchEvent.Type, "event data", watchEvent.Object).Info("Event received")
+		eventLogger := logger.WithValues("key", key, "event type", watchEvent.Type)
+		if _, isSecret := watchEvent.Object.(*corev1.Secret); !isSecret {
+			eventLogger = eventLogger.WithValues("event data", watchEvent.Object)
+		}
+		eventLogger.Info("Event received")
 		var prior client.Object
 		switch watchEvent.Type {
 		case watch.Modified:
