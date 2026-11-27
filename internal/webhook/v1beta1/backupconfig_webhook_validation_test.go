@@ -22,7 +22,10 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 
 	cnpgextensionsv1beta1 "github.com/wal-g/cnpg-plugin-wal-g/api/v1beta1"
 )
@@ -37,6 +40,107 @@ var _ = Describe("BackupConfig Webhook Validation", func() {
 		ctx = context.Background()
 		validator = BackupConfigCustomValidator{}
 	})
+
+	DescribeTableSubtree("BackupConfig encryption validation",
+		func(encryption map[string]any, errorField string) {
+			var config *unstructured.Unstructured
+
+			BeforeEach(func() {
+				config = &unstructured.Unstructured{Object: map[string]any{
+					"apiVersion": cnpgextensionsv1beta1.GroupVersion.String(),
+					"kind":       "BackupConfig",
+					"metadata": map[string]any{
+						"generateName": "encryption-validation-",
+						"namespace":    "default",
+					},
+					"spec": map[string]any{
+						"storage": map[string]any{
+							"type": "s3",
+							"s3":   map[string]any{"prefix": "s3://test-bucket/backups"},
+						},
+					},
+				}}
+				if encryption != nil {
+					Expect(unstructured.SetNestedMap(config.Object, encryption, "spec", "encryption")).To(Succeed())
+				}
+			})
+
+			It("validates both webhook create and update requests", func() {
+				var backupConfig cnpgextensionsv1beta1.BackupConfig
+				Expect(runtime.DefaultUnstructuredConverter.FromUnstructured(config.Object, &backupConfig)).To(Succeed())
+				_, createErr := validator.ValidateCreate(ctx, &backupConfig)
+				oldConfig := backupConfig.DeepCopy()
+				oldConfig.Spec.Encryption = cnpgextensionsv1beta1.BackupEncryptionConfig{
+					Method:                       "pgp",
+					ExistingEncryptionSecretName: "original-pgp-key",
+				}
+				_, updateErr := validator.ValidateUpdate(ctx, oldConfig, &backupConfig)
+				for _, err := range []error{createErr, updateErr} {
+					if errorField == "" {
+						Expect(err).NotTo(HaveOccurred())
+					} else {
+						Expect(apierrors.IsInvalid(err)).To(BeTrue())
+						Expect(err.Error()).To(ContainSubstring(errorField))
+					}
+				}
+			})
+
+			It("enforces the contract through the API server on create", func() {
+				err := k8sClient.Create(ctx, config)
+				if err == nil {
+					DeferCleanup(func() {
+						Expect(k8sClient.Delete(ctx, config)).To(Succeed())
+					})
+				}
+				if errorField == "" {
+					Expect(err).NotTo(HaveOccurred())
+				} else {
+					Expect(apierrors.IsInvalid(err)).To(BeTrue())
+					Expect(err.Error()).To(ContainSubstring(errorField))
+				}
+			})
+
+			It("enforces the contract through the API server on update", func() {
+				original := config.DeepCopy()
+				Expect(unstructured.SetNestedMap(original.Object, map[string]any{
+					"method": "pgp", "encryptionSecret": "original-pgp-key",
+				}, "spec", "encryption")).To(Succeed())
+				Expect(k8sClient.Create(ctx, original)).To(Succeed())
+				DeferCleanup(func() {
+					Expect(k8sClient.Delete(ctx, original)).To(Succeed())
+				})
+				if encryption != nil {
+					Expect(unstructured.SetNestedMap(original.Object, encryption, "spec", "encryption")).To(Succeed())
+				} else {
+					unstructured.RemoveNestedField(original.Object, "spec", "encryption")
+				}
+				err := k8sClient.Update(ctx, original)
+				if errorField == "" {
+					Expect(err).NotTo(HaveOccurred())
+				} else {
+					Expect(apierrors.IsInvalid(err)).To(BeTrue())
+					Expect(err.Error()).To(ContainSubstring(errorField))
+				}
+			})
+		},
+		Entry("without encryption", nil, ""),
+		Entry("with an empty encryption block", map[string]any{}, ""),
+		Entry("with an explicitly empty method", map[string]any{"method": ""}, ""),
+		Entry("with none and no Secret", map[string]any{"method": "none"}, ""),
+		Entry("with none and an unused Secret reference",
+			map[string]any{"method": "none", "encryptionSecret": "unused-key"}, ""),
+		Entry("with libsodium and automatic key generation", map[string]any{"method": "libsodium"}, ""),
+		Entry("with libsodium and an existing Secret reference",
+			map[string]any{"method": "libsodium", "encryptionSecret": "libsodium-key"}, ""),
+		Entry("with pgp and a Secret reference",
+			map[string]any{"method": "pgp", "encryptionSecret": "pgp-key"}, ""),
+		Entry("with pgp and no Secret reference", map[string]any{"method": "pgp"}, "encryptionSecret"),
+		Entry("with pgp and an empty Secret reference",
+			map[string]any{"method": "pgp", "encryptionSecret": ""}, "encryptionSecret"),
+		Entry("with an unknown method", map[string]any{"method": "unknown"}, "method"),
+		Entry("with an incorrectly capitalized method",
+			map[string]any{"method": "PGP", "encryptionSecret": "pgp-key"}, "method"),
+	)
 
 	Context("validateS3MutualExclusivity", func() {
 		It("should pass validation when only direct values are provided", func() {
