@@ -88,8 +88,8 @@ spec:
                       the plugin generates a random key in a Secret named "<backupconfig-name>-encryption".
 
                       For "pgp", encryptionSecret is required and no key is generated automatically.
-                      The Secret must contain "pgpKey" and may contain "pgpKeyPassphrase" for an encrypted private key.
-                      A public key is sufficient for encryption; the corresponding private key is required for recovery.
+                      Use a private PGP key (including its public part) in "pgpKey" so the cluster can both
+                      encrypt backups/WAL and decrypt archived WAL. Set "pgpKeyPassphrase" if the private key is passphrase-protected.
                       No Secret is required when the method is "none" or empty.
                     type: string
                   method:
