@@ -16,7 +16,7 @@ ARG USE_LZO=1
 # Install lib dependencies
 RUN apt update && apt install -y libbrotli-dev liblzo2-dev libsodium-dev curl cmake git
 # Clone wal-g sources
-RUN git clone --depth 1 --branch ${WALG_VERSION} ${WALG_REPO} $(go env GOPATH)/src/github.com/wal-g/wal-g
+RUN git clone --single-branch --branch ${WALG_VERSION} ${WALG_REPO} $(go env GOPATH)/src/github.com/wal-g/wal-g
 
 # Preparing && building necessary dependencies
 RUN cd $(go env GOPATH)/src/github.com/wal-g/wal-g && \
