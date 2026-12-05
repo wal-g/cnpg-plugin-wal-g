@@ -88,6 +88,7 @@ func (v *BackupConfigCustomValidator) validateBackupConfig(backupconfig *v1beta1
 		v.validateStorage,
 		v.validateS3MutualExclusivity,
 		v.validateGCSMutualExclusivity,
+		v.validateEncryption,
 	}
 
 	var allWarnings admission.Warnings
@@ -111,6 +112,22 @@ func (v *BackupConfigCustomValidator) validateBackupConfig(backupconfig *v1beta1
 	return allWarnings, apierrors.NewInvalid(
 		schema.GroupKind{Group: "cnpg-extensions.yandex.cloud", Kind: "BackupConfig"},
 		backupconfig.GetName(), allErrs)
+}
+
+func (v *BackupConfigCustomValidator) validateEncryption(backupConfig *v1beta1.BackupConfig) (admission.Warnings, error) {
+	encryption := backupConfig.Spec.Encryption
+	path := field.NewPath("spec", "encryption")
+	switch encryption.Method {
+	case "", "none", "libsodium":
+		return nil, nil
+	case "pgp":
+		if encryption.ExistingEncryptionSecretName == "" {
+			return nil, field.Required(path.Child("encryptionSecret"), "required when method is pgp")
+		}
+		return nil, nil
+	default:
+		return nil, field.NotSupported(path.Child("method"), encryption.Method, []string{"", "none", "libsodium", "pgp"})
+	}
 }
 
 func (v *BackupConfigCustomValidator) validateStorage(backupconfig *v1beta1.BackupConfig) (admission.Warnings, error) {

@@ -18,14 +18,19 @@ package resourcecachingclient
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -73,6 +78,44 @@ var _ = Describe("ResourceCachingClient", func() {
 	})
 
 	Describe("Get operation", func() {
+		DescribeTable("logs watch events without exposing Secret contents", func(object client.Object, includeData bool) {
+			object = object.DeepCopyObject().(client.Object)
+			object.SetNamespace(namespace)
+			var logs strings.Builder
+			logger := funcr.New(func(_, message string) { _, _ = logs.WriteString(message) }, funcr.Options{Verbosity: 1})
+			watcher := watch.NewRaceFreeFake()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				cachingClient.updateCache(logr.NewContext(testCtx, logger), client.ObjectKeyFromObject(object).String(), watcher)
+			}()
+			DeferCleanup(func() {
+				watcher.Stop()
+				Eventually(done, 5*time.Second).Should(BeClosed())
+			})
+			watcher.Modify(object)
+			watcher.Stop()
+			Eventually(done, 5*time.Second).Should(BeClosed())
+			Expect(logs.String()).To(ContainSubstring("Event received"))
+			Expect(logs.String()).To(ContainSubstring(object.GetName()))
+			Expect(logs.String()).To(ContainSubstring("MODIFIED"))
+			if includeData {
+				Expect(logs.String()).To(ContainSubstring("event data"))
+				Expect(logs.String()).To(ContainSubstring("visible-configmap-value"))
+			} else {
+				Expect(logs.String()).NotTo(ContainSubstring("event data"))
+			}
+			for _, value := range []string{"never-log-key", "never-log-passphrase"} {
+				Expect(logs.String()).NotTo(ContainSubstring(value))
+				Expect(logs.String()).NotTo(ContainSubstring(base64.StdEncoding.EncodeToString([]byte(value))))
+			}
+		}, Entry("Secret: retains identity and event type", &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "pgp-secret"},
+			Data:       map[string][]byte{"pgpKey": []byte("never-log-key"), "pgpKeyPassphrase": []byte("never-log-passphrase")},
+		}, false), Entry("ConfigMap: retains the full event object", &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "visible-configmap"}, Data: map[string]string{"key": "visible-configmap-value"},
+		}, true))
+
 		It("should cache ConfigMap on first Get and serve from cache on subsequent Gets", func() {
 			cm := &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{

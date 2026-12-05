@@ -305,7 +305,7 @@ var _ = Describe("BackupConfig RBAC", func() {
 			))
 		})
 
-		It("should include permissions for encryption secrets", func() {
+		DescribeTable("should include permissions for encryption secrets", func(method string) {
 			backupConfigs := []v1beta1.BackupConfig{
 				{
 					ObjectMeta: metav1.ObjectMeta{
@@ -328,7 +328,7 @@ var _ = Describe("BackupConfig RBAC", func() {
 							},
 						},
 						Encryption: v1beta1.BackupEncryptionConfig{
-							Method:                       "libsodium",
+							Method:                       method,
 							ExistingEncryptionSecretName: "encryption-secret",
 						},
 					},
@@ -343,7 +343,7 @@ var _ = Describe("BackupConfig RBAC", func() {
 				"encryption-secret",
 				"s3-credentials",
 			))
-		})
+		}, Entry("libsodium", "libsodium"), Entry("pgp", "pgp"))
 
 		It("should handle multiple BackupConfigs with different reference types", func() {
 			backupConfigs := []v1beta1.BackupConfig{

@@ -63,6 +63,8 @@ type Config struct {
 	WalgLibsodiumKeyTransform         string `json:"WALG_LIBSODIUM_KEY_TRANSFORM,omitempty"`
 	WalgLogDestination                string `json:"WALG_LOG_DESTINATION,omitempty"`
 	WalgNetworkRateLimit              int    `json:"WALG_NETWORK_RATE_LIMIT,omitempty"`
+	WalgPgpKey                        string `json:"WALG_PGP_KEY,omitempty"`
+	WalgPgpKeyPassphrase              string `json:"WALG_PGP_KEY_PASSPHRASE,omitempty"`
 	WalgPgpKeyPath                    string `json:"WALG_PGP_KEY_PATH,omitempty"`
 	WalgPrefetchDir                   string `json:"WALG_PREFETCH_DIR,omitempty"`
 	WalgPreventWalOverwrite           string `json:"WALG_PREVENT_WAL_OVERWRITE,omitempty"`
@@ -176,9 +178,13 @@ func NewConfigFromBackupConfig(backupConfig *v1beta1.BackupConfigWithSecrets, pg
 
 	// Configure encryption if enabled
 	if backupConfig.Spec.Encryption != nil {
-		if backupConfig.Spec.Encryption.Method == "libsodium" {
+		switch backupConfig.Spec.Encryption.Method {
+		case "libsodium":
 			config.WalgLibsodiumKey = backupConfig.Spec.Encryption.EncryptionKeyData
 			config.WalgLibsodiumKeyTransform = "hex"
+		case "pgp":
+			config.WalgPgpKey = backupConfig.Spec.Encryption.EncryptionKeyData
+			config.WalgPgpKeyPassphrase = backupConfig.Spec.Encryption.EncryptionKeyPassphrase
 		}
 	}
 	config.WalgDeltaMaxSteps = backupConfig.Spec.DeltaMaxSteps

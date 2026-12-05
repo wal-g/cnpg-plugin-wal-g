@@ -17,6 +17,7 @@ limitations under the License.
 package v1beta1
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 
@@ -55,7 +56,10 @@ type StorageConfigWithSecrets struct {
 // BackupEncryptionConfigWithSecrets defines encryption configuration with embedded secrets data
 type BackupEncryptionConfigWithSecrets struct {
 	BackupEncryptionConfig
+	// EncryptionKeyData contains the libsodium or PGP key for the selected method.
 	EncryptionKeyData string
+	// EncryptionKeyPassphrase contains the optional PGP private key passphrase, without trimming.
+	EncryptionKeyPassphrase string
 }
 
 // backupConfigSpec defines the BackupConfigSpec extended with secrets data
@@ -110,14 +114,10 @@ func (b *BackupConfig) makeEncryptionConfigWithPrefilledSecrets(
 ) (*BackupEncryptionConfigWithSecrets, error) {
 	newCfg := &BackupEncryptionConfigWithSecrets{BackupEncryptionConfig: *b.Spec.Encryption.DeepCopy()}
 
-	secretName := b.Spec.Encryption.ExistingEncryptionSecretName
-	if secretName == "" {
-		secretName = fmt.Sprintf("%s-encryption", b.Name)
-	}
-
 	switch b.Spec.Encryption.Method {
 	case "libsodium": // For libsodium we need to extract only encryption key
 		{
+			secretName := GetBackupConfigEncryptionSecretName(b)
 			secretKeyName := "libsodiumKey"
 			encryptionKey, err := extractValueFromSecret(ctx, c, &v1.SecretKeySelector{
 				LocalObjectReference: v1.LocalObjectReference{Name: secretName},
@@ -128,6 +128,28 @@ func (b *BackupConfig) makeEncryptionConfigWithPrefilledSecrets(
 			}
 			newCfg.EncryptionKeyData = string(encryptionKey)
 		}
+	case "pgp":
+		if b.Spec.Encryption.ExistingEncryptionSecretName == "" {
+			return nil, fmt.Errorf("encryptionSecret is required when method is pgp")
+		}
+		secretKey := client.ObjectKey{
+			Namespace: b.Namespace,
+			Name:      b.Spec.Encryption.ExistingEncryptionSecretName,
+		}
+		// Read the key and passphrase together so they come from the same Secret version.
+		secret := &v1.Secret{}
+		if err := c.Get(ctx, secretKey, secret); err != nil {
+			return nil, fmt.Errorf("while getting PGP encryption secret %s: %w", secretKey, err)
+		}
+		key, ok := secret.Data["pgpKey"]
+		if !ok {
+			return nil, fmt.Errorf("missing pgpKey in PGP encryption secret %s", secretKey)
+		}
+		if len(bytes.TrimSpace(key)) == 0 {
+			return nil, fmt.Errorf("empty pgpKey in PGP encryption secret %s", secretKey)
+		}
+		newCfg.EncryptionKeyData = string(key)
+		newCfg.EncryptionKeyPassphrase = string(secret.Data["pgpKeyPassphrase"])
 	case "", "none": // Do not fill anything if encryption method is none or not specified
 		return newCfg, nil
 	default:
