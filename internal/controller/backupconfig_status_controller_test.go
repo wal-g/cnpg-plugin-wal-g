@@ -31,6 +31,7 @@ import (
 	"github.com/wal-g/cnpg-plugin-wal-g/pkg/walg"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -46,6 +47,7 @@ type statusWALCalls struct {
 	readErr, writeErr, walErr       error
 	backupErr, sizeErr              error
 	walTimelines                    map[int][]walg.WALTimelineInfo
+	walErrs                         map[int]error
 	onArchive                       func()
 	onBackups, onSize               func()
 }
@@ -73,6 +75,9 @@ func (f fakeStatusWALClient) WALShow(context.Context) ([]walg.WALTimelineInfo, e
 	}
 	if f.calls.walErr != nil {
 		return nil, f.calls.walErr
+	}
+	if err := f.calls.walErrs[f.pgVersion]; err != nil {
+		return nil, err
 	}
 	if timelines, ok := f.calls.walTimelines[f.pgVersion]; ok {
 		return timelines, nil
@@ -325,6 +330,39 @@ var _ = Describe("BackupConfig Status Controller", func() {
 		Entry("an owned Backup has a malformed version label", false, ptr.To("unknown")),
 		Entry("an owned Backup has a version below the known range", false, ptr.To("10")),
 		Entry("an owned Backup has a version above the known range", false, ptr.To("20")),
+	)
+
+	DescribeTable("should not report WAL integrity as passed when wal-g wal-show fails",
+		func(walTimelines map[int][]walg.WALTimelineInfo, walErrs map[int]error,
+			status metav1.ConditionStatus, reason string, messageParts ...string) {
+			s.calls.walTimelines = walTimelines
+			s.calls.walErrs = walErrs
+
+			Expect(s.reconcile()).To(Succeed())
+			condition := meta.FindStatusCondition(s.config().Status.Conditions, v1beta1.ConditionTypeWALIntegrityCheck)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Status).To(Equal(status))
+			Expect(condition.Reason).To(Equal(reason))
+			for _, part := range messageParts {
+				Expect(condition.Message).To(ContainSubstring(part))
+			}
+			if status == metav1.ConditionUnknown {
+				Expect(s.config().Status.Phase).To(Equal(v1beta1.BackupConfigPhaseUnknown))
+			}
+		},
+		Entry("wal-show fails for the only version with WAL",
+			nil, map[int]error{17: errors.New("archive unavailable")},
+			metav1.ConditionUnknown, "WALIntegrityCheckError", "PG versions 17"),
+		Entry("wal-show fails for some versions while the others are OK",
+			nil, map[int]error{11: errors.New("timeout"), 18: errors.New("timeout")},
+			metav1.ConditionUnknown, "WALIntegrityCheckError", "PG versions 11, 18"),
+		Entry("missing segments in one version take precedence over a failure in another",
+			map[int][]walg.WALTimelineInfo{17: {{Status: "LOST_SEGMENTS", MissingSegments: []string{"missing-wal"}}}},
+			map[int]error{18: errors.New("timeout")},
+			metav1.ConditionFalse, "WALIntegrityCheckFailed", "missing WAL segments detected", "PG versions 18"),
+		Entry("every version is checked successfully",
+			nil, nil,
+			metav1.ConditionTrue, "WALIntegrityCheckPassed"),
 	)
 
 	DescribeTable("should delay archive retries after storage failures", func(failure string) {

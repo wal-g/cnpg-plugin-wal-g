@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -536,7 +537,9 @@ func (c *BackupConfigStatusController) resolvePGVersions(
 }
 
 // reconcileWALStatus checks WAL integrity and evaluates recoverability points
-// by running `wal-g wal-show --detailed-json` across all known PG major versions
+// by running `wal-g wal-show --detailed-json` for each resolved PG major version.
+// The check passes only if wal-show succeeded for every version and found no problems;
+// if wal-show failed for any version and no problems were found elsewhere, the result is Unknown.
 func (c *BackupConfigStatusController) reconcileWALStatus(
 	ctx context.Context,
 	backupConfig *v1beta1.BackupConfig,
@@ -545,6 +548,7 @@ func (c *BackupConfigStatusController) reconcileWALStatus(
 ) {
 	allTimelinesOK := true
 	hasMissingSegments := false
+	var failedPGVersions []string
 	var earliestBackupTime *time.Time
 
 	// Iterate over PG major versions that actually have backups for this BackupConfig
@@ -552,9 +556,11 @@ func (c *BackupConfigStatusController) reconcileWALStatus(
 		walgClient := c.newWALClient(backupConfigWithSecrets, pgVersion)
 		timelines, err := walgClient.WALShow(ctx)
 		if err != nil {
-			// Not all PG versions will have WAL data, so we just log and continue
-			logger.V(1).Info("Failed to get WAL info for PG version, skipping",
+			// wal-show prints an empty list for a prefix without WAL, so an error means
+			// that WAL of this PG version could not be checked
+			logger.Info("WAL integrity could not be checked for PG version",
 				"pgVersion", pgVersion, "error", err)
+			failedPGVersions = append(failedPGVersions, strconv.Itoa(pgVersion))
 			continue
 		}
 
@@ -589,10 +595,12 @@ func (c *BackupConfigStatusController) reconcileWALStatus(
 	}
 
 	// Set WAL integrity condition
-	if allTimelinesOK && !hasMissingSegments {
-		setCondition(backupConfig, v1beta1.ConditionTypeWALIntegrityCheck, metav1.ConditionTrue,
-			"WALIntegrityCheckPassed", "All WAL timelines are OK with no missing segments")
-	} else {
+	failedPGVersionsMessage := ""
+	if len(failedPGVersions) > 0 {
+		failedPGVersionsMessage = "wal-g wal-show failed for PG versions " + strings.Join(failedPGVersions, ", ")
+	}
+	switch {
+	case !allTimelinesOK || hasMissingSegments:
 		reason := "WALIntegrityCheckFailed"
 		message := "WAL integrity issues detected:"
 		if !allTimelinesOK {
@@ -604,8 +612,17 @@ func (c *BackupConfigStatusController) reconcileWALStatus(
 			}
 			message += " missing WAL segments detected"
 		}
+		if failedPGVersionsMessage != "" {
+			message += "; " + failedPGVersionsMessage
+		}
 		setCondition(backupConfig, v1beta1.ConditionTypeWALIntegrityCheck, metav1.ConditionFalse,
 			reason, message)
+	case failedPGVersionsMessage != "":
+		setCondition(backupConfig, v1beta1.ConditionTypeWALIntegrityCheck, metav1.ConditionUnknown,
+			"WALIntegrityCheckError", "WAL integrity could not be checked: "+failedPGVersionsMessage)
+	default:
+		setCondition(backupConfig, v1beta1.ConditionTypeWALIntegrityCheck, metav1.ConditionTrue,
+			"WALIntegrityCheckPassed", "All WAL timelines are OK with no missing segments")
 	}
 }
 
