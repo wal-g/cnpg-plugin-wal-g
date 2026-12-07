@@ -11,7 +11,7 @@ This plugin adds backup and restore functionality to [CloudNativePG](https://clo
 - [x] Full and incremental backups creation
 - [x] Continuous WAL archivation/restoration
 - [x] Encryption with symmetric key via `libsodium`
-- [ ] Encryption with asymmetric key via `GPG` (planned)
+- [x] Encryption with OpenPGP
 
 #### Restore
 

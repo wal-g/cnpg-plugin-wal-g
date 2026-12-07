@@ -179,6 +179,35 @@ var _ = Describe("ReconcilerImplementation", func() {
 			}
 		})
 
+		It("uses the supplied PGP Secret without generating or adopting a key", func() {
+			backupConfig.Spec.Encryption = v1beta1.BackupEncryptionConfig{
+				Method: "pgp", ExistingEncryptionSecretName: "user-pgp-key",
+			}
+			Expect(fakeClient.Update(ctx, backupConfig)).To(Succeed())
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "user-pgp-key", Namespace: testNamespace},
+				Data:       map[string][]byte{"pgpKey": []byte("pgp-key"), "pgpKeyPassphrase": []byte("passphrase")},
+			}
+			Expect(fakeClient.Create(ctx, secret)).To(Succeed())
+			original := secret.DeepCopy()
+			for range 2 {
+				result, err := reconciler.Pre(ctx, request)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result.Behavior).To(Equal(cnpgi.ReconcilerHooksResult_BEHAVIOR_CONTINUE))
+			}
+			Expect(fakeClient.Get(ctx, client.ObjectKeyFromObject(secret), secret)).To(Succeed())
+			Expect(secret.Data).To(Equal(original.Data))
+			Expect(secret.OwnerReferences).To(BeEmpty())
+			var secrets corev1.SecretList
+			Expect(fakeClient.List(ctx, &secrets, client.InNamespace(testNamespace))).To(Succeed())
+			Expect(secrets.Items).To(HaveLen(1))
+			var role rbacv1.Role
+			Expect(fakeClient.Get(ctx, types.NamespacedName{
+				Namespace: testNamespace, Name: controller.GetRoleNameForBackupConfig(testCluster.Name),
+			}, &role)).To(Succeed())
+			Expect(role.Rules[2].ResourceNames).To(ContainElement(secret.Name))
+		})
+
 		It("should create Role and RoleBinding for the cluster", func() {
 			result, err := reconciler.Pre(ctx, request)
 			Expect(err).NotTo(HaveOccurred())

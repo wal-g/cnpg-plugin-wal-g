@@ -18,6 +18,7 @@ package walg
 
 import (
 	"context"
+	"os"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -47,7 +48,7 @@ var _ = Describe("WAL-G Config Integration Tests", func() {
 	})
 
 	Context("End-to-End WAL-G Configuration", func() {
-		It("should generate correct wal-g config from BackupConfig with direct values", func() {
+		DescribeTable("should generate correct wal-g config from BackupConfig with direct values", func(method, passphrase string, expectedEncryption map[string]string) {
 			// Create test BackupConfig with direct values
 			backupConfig := &v1beta1.BackupConfig{
 				ObjectMeta: metav1.ObjectMeta{
@@ -76,7 +77,7 @@ var _ = Describe("WAL-G Config Integration Tests", func() {
 						},
 					},
 					Encryption: v1beta1.BackupEncryptionConfig{
-						Method:                       "libsodium",
+						Method:                       method,
 						ExistingEncryptionSecretName: "encryption-secret",
 					},
 				},
@@ -94,6 +95,17 @@ var _ = Describe("WAL-G Config Integration Tests", func() {
 				},
 			}
 
+			pgpKey := "unused-pgp-key"
+			if method == "pgp" {
+				fixture := "private.asc"
+				if passphrase != "" {
+					fixture = "protected.asc"
+				}
+				data, err := os.ReadFile("../../internal/testdata/pgp/" + fixture)
+				Expect(err).NotTo(HaveOccurred())
+				pgpKey = string(data)
+				expectedEncryption["WALG_PGP_KEY"] = pgpKey
+			}
 			// Create test Secret for encryption
 			encryptionSecret := &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
@@ -101,7 +113,9 @@ var _ = Describe("WAL-G Config Integration Tests", func() {
 					Namespace: namespace,
 				},
 				Data: map[string][]byte{
-					"libsodiumKey": []byte("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+					"libsodiumKey":     []byte("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+					"pgpKey":           []byte(pgpKey),
+					"pgpKeyPassphrase": []byte(passphrase),
 				},
 			}
 
@@ -128,8 +142,6 @@ var _ = Describe("WAL-G Config Integration Tests", func() {
 			Expect(walgConfig.WalgS3StorageClass).To(Equal("STANDARD_IA"))
 			Expect(walgConfig.WalgDownloadFileRetries).To(Equal(10))
 			Expect(walgConfig.WalgDeltaMaxSteps).To(Equal(5))
-			Expect(walgConfig.WalgLibsodiumKey).To(Equal("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
-			Expect(walgConfig.WalgLibsodiumKeyTransform).To(Equal("hex"))
 
 			// Verify environment variables
 			envMap := walgConfig.ToEnvMap()
@@ -142,9 +154,25 @@ var _ = Describe("WAL-G Config Integration Tests", func() {
 			Expect(envMap["WALG_S3_STORAGE_CLASS"]).To(Equal("STANDARD_IA"))
 			Expect(envMap["WALG_DOWNLOAD_FILE_RETRIES"]).To(Equal("10"))
 			Expect(envMap["WALG_DELTA_MAX_STEPS"]).To(Equal("5"))
-			Expect(envMap["WALG_LIBSODIUM_KEY"]).To(Equal("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
-			Expect(envMap["WALG_LIBSODIUM_KEY_TRANSFORM"]).To(Equal("hex"))
-		})
+			for _, key := range []string{"WALG_LIBSODIUM_KEY", "WALG_LIBSODIUM_KEY_TRANSFORM", "WALG_PGP_KEY", "WALG_PGP_KEY_PASSPHRASE"} {
+				if value, ok := expectedEncryption[key]; ok {
+					Expect(envMap).To(HaveKeyWithValue(key, value))
+				} else {
+					Expect(envMap).NotTo(HaveKey(key))
+				}
+			}
+		},
+			Entry("an omitted method", "", "ignored-passphrase", map[string]string{}),
+			Entry("none", "none", "ignored-passphrase", map[string]string{}),
+			Entry("libsodium", "libsodium", "ignored-passphrase", map[string]string{
+				"WALG_LIBSODIUM_KEY":           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+				"WALG_LIBSODIUM_KEY_TRANSFORM": "hex",
+			}),
+			Entry("PGP without a passphrase", "pgp", "", map[string]string{}),
+			Entry("PGP with a passphrase", "pgp", " passphrase\n ", map[string]string{
+				"WALG_PGP_KEY_PASSPHRASE": " passphrase\n ",
+			}),
+		)
 
 		It("should generate correct wal-g config from BackupConfig with Secret references", func() {
 			// Create test BackupConfig with Secret references

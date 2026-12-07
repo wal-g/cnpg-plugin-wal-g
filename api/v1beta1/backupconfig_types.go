@@ -182,19 +182,25 @@ type BackupConfigSpec struct {
 	Encryption BackupEncryptionConfig `json:"encryption,omitempty"`
 }
 
+// BackupEncryptionConfig defines the encryption method and its key Secret.
+// +kubebuilder:validation:XValidation:rule="!has(self.method) || self.method != 'pgp' || (has(self.encryptionSecret) && size(self.encryptionSecret) > 0)",message="encryptionSecret is required when method is pgp"
 type BackupEncryptionConfig struct {
 	// Method used for backup encryption.
-	// Currently "libsodium" method supported only.
+	// Supported methods are "libsodium" and "pgp".
 	// Use "none" or leave empty to disable encryption.
+	// +kubebuilder:validation:Enum="";none;libsodium;pgp
 	Method string `json:"method,omitempty"`
 
-	// Name of the existing secret with entryption keys.
+	// Name of the existing Secret containing encryption keys in the same namespace as the BackupConfig.
 	//
-	// If empty / not provided - secret will be generated automatically
-	// with name "<backupconfig-name>-encryption" and random key
+	// For "libsodium", the Secret must contain "libsodiumKey", a hex-encoded 32-byte key,
+	// for example generated with `openssl rand -hex 32`. If encryptionSecret is omitted,
+	// the plugin generates a random key in a Secret named "<backupconfig-name>-encryption".
 	//
-	// For "libsodium" method secret should contain single key "libsodiumKey"
-	// containing hex-encoded 32-bytes length key i.e. created with `openssl rand -hex 32`
+	// For "pgp", encryptionSecret is required and no key is generated automatically.
+	// Use a private PGP key (including its public part) in "pgpKey" so the cluster can both
+	// encrypt backups/WAL and decrypt archived WAL. Set "pgpKeyPassphrase" if the private key is passphrase-protected.
+	// No Secret is required when the method is "none" or empty.
 	ExistingEncryptionSecretName string `json:"encryptionSecret,omitempty"`
 }
 
