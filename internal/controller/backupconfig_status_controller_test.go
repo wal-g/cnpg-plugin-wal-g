@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"os"
 	"time"
 
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
@@ -160,6 +161,33 @@ var _ = Describe("BackupConfig Status Controller", func() {
 		DeferCleanup(cancel)
 		s = newStatusTest(ctx)
 	})
+
+	DescribeTable("reports invalid PGP credentials before WAL-G and recovers after Secret correction", func(fixture, passphrase string) {
+		data, err := os.ReadFile("../testdata/pgp/" + fixture)
+		Expect(err).NotTo(HaveOccurred())
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "pgp", Namespace: s.key.Namespace},
+			Data:       map[string][]byte{"pgpKey": data, "pgpKeyPassphrase": []byte(passphrase)},
+		}
+		Expect(s.controller.client.Create(s.ctx, secret)).To(Succeed())
+		config := s.config()
+		config.Spec.Encryption = v1beta1.BackupEncryptionConfig{Method: "pgp", ExistingEncryptionSecretName: secret.Name}
+		Expect(s.controller.client.Update(s.ctx, config)).To(Succeed())
+		Expect(s.reconcile()).To(Succeed())
+		Expect(getConditionStatus(s.config(), v1beta1.ConditionTypeCredentialsValid)).To(Equal(metav1.ConditionFalse))
+		Expect(s.config().Status.Phase).To(Equal(v1beta1.BackupConfigPhaseFailed))
+		Expect([]int{s.calls.read, s.calls.write, s.calls.wal}).To(Equal([]int{0, 0, 0}))
+
+		data, err = os.ReadFile("../testdata/pgp/protected.asc")
+		Expect(err).NotTo(HaveOccurred())
+		secret.Data = map[string][]byte{"pgpKey": data, "pgpKeyPassphrase": []byte(" passphrase\n ")}
+		Expect(s.controller.client.Update(s.ctx, secret)).To(Succeed())
+		Expect(s.reconcile()).To(Succeed())
+		Expect(getConditionStatus(s.config(), v1beta1.ConditionTypeCredentialsValid)).To(Equal(metav1.ConditionTrue))
+		Expect(s.calls.read).To(Equal(1))
+	}, Entry("public-only key", "public.asc", ""),
+		Entry("wrong passphrase", "protected.asc", "wrong-passphrase"),
+	)
 
 	It("should check availability while delaying archive scans from their completion", func() {
 		s.calls.onArchive = func() {

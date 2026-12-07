@@ -221,7 +221,7 @@ func copyInto(obj runtime.Object, out client.Object) error {
 func (c *Client) updateCache(ctx context.Context, key string, watcher watch.Interface) {
 	logger := log.FromContext(ctx).WithName("narrowcache").V(1) // Debug logs only for this method
 	for watchEvent := range watcher.ResultChan() {
-		logger.WithValues("key", key, "event type", watchEvent.Type, "event data", watchEvent.Object).Info("Event received")
+		logger.Info("Event received", "key", key, "event type", watchEvent.Type)
 		var prior client.Object
 		switch watchEvent.Type {
 		case watch.Modified:

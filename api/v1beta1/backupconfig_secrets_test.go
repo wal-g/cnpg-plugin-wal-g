@@ -18,10 +18,13 @@ package v1beta1
 
 import (
 	"context"
+	"os"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -779,6 +782,165 @@ var _ = Describe("BackupConfig Secrets", func() {
 		})
 	})
 
+	Context("encryption Secret resolution", func() {
+		privateKey := readPGPTestKey("private.asc")
+		protectedKey := readPGPTestKey("protected.asc")
+		var backupConfig *BackupConfig
+
+		BeforeEach(func() {
+			backupConfig = &BackupConfig{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-backup-config", Namespace: namespace},
+			}
+			fakeClient = fake.NewClientBuilder().WithScheme(scheme).Build()
+		})
+
+		DescribeTable("resolves the selected method without changing Secret values",
+			func(method, secretName string, data map[string][]byte, expectedKey, expectedPassphrase string) {
+				backupConfig.Spec.Encryption = BackupEncryptionConfig{
+					Method: method, ExistingEncryptionSecretName: secretName,
+				}
+				if data != nil {
+					name := secretName
+					if name == "" {
+						name = backupConfig.Name + "-encryption"
+					}
+					Expect(fakeClient.Create(ctx, &corev1.Secret{
+						ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}, Data: data,
+					})).To(Succeed())
+				}
+
+				original := backupConfig.DeepCopy()
+				resolved, err := backupConfig.PrefetchSecretsData(ctx, fakeClient)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(resolved.Spec.Encryption.EncryptionKeyData).To(Equal(expectedKey))
+				Expect(resolved.Spec.Encryption.EncryptionKeyPassphrase).To(Equal(expectedPassphrase))
+				Expect(backupConfig).To(Equal(original))
+			},
+			Entry("an omitted method does not require a Secret", "", "", nil, "", ""),
+			Entry("none does not require a Secret", "none", "", nil, "", ""),
+			Entry("none ignores a missing Secret reference", "none", "missing-secret", nil, "", ""),
+			Entry("libsodium uses an explicit Secret", "libsodium", "libsodium-secret",
+				map[string][]byte{"libsodiumKey": []byte("libsodium-key")}, "libsodium-key", ""),
+			Entry("libsodium uses the generated Secret name", "libsodium", "",
+				map[string][]byte{"libsodiumKey": []byte("generated-key")}, "generated-key", ""),
+			Entry("PGP reads a private key without a passphrase", "pgp", "pgp-secret",
+				map[string][]byte{"pgpKey": []byte(privateKey)}, privateKey, ""),
+			Entry("PGP preserves the complete key and passphrase", "pgp", "pgp-secret",
+				map[string][]byte{
+					"pgpKey": []byte(protectedKey), "pgpKeyPassphrase": []byte(pgpTestPassphrase),
+				}, protectedKey, pgpTestPassphrase),
+			Entry("PGP accepts expired keys for archive recovery", "pgp", "pgp-secret",
+				map[string][]byte{"pgpKey": []byte(readPGPTestKey("expired.asc"))},
+				readPGPTestKey("expired.asc"), ""),
+			Entry("PGP accepts escaped newlines as WAL-G does", "pgp", "pgp-secret",
+				map[string][]byte{"pgpKey": []byte(strings.ReplaceAll(privateKey, "\n", `\n`))},
+				strings.ReplaceAll(privateKey, "\n", `\n`), ""),
+			Entry("PGP accepts an explicitly empty passphrase", "pgp", "pgp-secret",
+				map[string][]byte{"pgpKey": []byte(privateKey), "pgpKeyPassphrase": {}}, privateKey, ""),
+		)
+
+		DescribeTable("rejects invalid encryption configuration without exposing Secret contents",
+			func(method, secretName string, data map[string][]byte, message string, notFound bool) {
+				backupConfig.Spec.Encryption = BackupEncryptionConfig{
+					Method: method, ExistingEncryptionSecretName: secretName,
+				}
+				if data != nil {
+					name := secretName
+					if name == "" {
+						name = backupConfig.Name + "-encryption"
+					}
+					Expect(fakeClient.Create(ctx, &corev1.Secret{
+						ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}, Data: data,
+					})).To(Succeed())
+				}
+
+				resolved, err := backupConfig.PrefetchSecretsData(ctx, fakeClient)
+				Expect(err).To(HaveOccurred())
+				Expect(resolved).To(BeNil())
+				Expect(err.Error()).To(ContainSubstring(message))
+				Expect(apierrors.IsNotFound(err)).To(Equal(notFound))
+				Expect(err.Error()).NotTo(ContainSubstring("sensitive-key"))
+				Expect(err.Error()).NotTo(ContainSubstring("sensitive-passphrase"))
+			},
+			Entry("PGP requires an explicit reference even when the generated Secret name exists", "pgp", "",
+				map[string][]byte{"pgpKey": []byte("sensitive-key")}, "encryptionSecret is required", false),
+			Entry("the PGP Secret is missing", "pgp", "missing-secret", nil,
+				"while getting PGP encryption secret test-namespace/missing-secret", true),
+			Entry("pgpKey is missing", "pgp", "pgp-secret",
+				map[string][]byte{"pgpKeyPassphrase": []byte("sensitive-passphrase")}, "missing pgpKey", false),
+			Entry("pgpKey is empty", "pgp", "pgp-secret",
+				map[string][]byte{"pgpKey": {}, "pgpKeyPassphrase": []byte("sensitive-passphrase")}, "empty pgpKey", false),
+			Entry("pgpKey contains only whitespace", "pgp", "pgp-secret",
+				map[string][]byte{"pgpKey": []byte(" \n\t ")}, "empty pgpKey", false),
+			Entry("pgpKey is malformed", "pgp", "pgp-secret",
+				map[string][]byte{"pgpKey": []byte("sensitive-key")}, "valid armored PGP private key", false),
+			Entry("pgpKey is public-only", "pgp", "pgp-secret",
+				map[string][]byte{"pgpKey": []byte(readPGPTestKey("public.asc"))}, "private key material", false),
+			Entry("a protected private key requires a passphrase", "pgp", "pgp-secret",
+				map[string][]byte{"pgpKey": []byte(protectedKey)}, "pgpKeyPassphrase is required", false),
+			Entry("an incorrect passphrase is rejected", "pgp", "pgp-secret",
+				map[string][]byte{"pgpKey": []byte(protectedKey), "pgpKeyPassphrase": []byte("sensitive-passphrase")},
+				"cannot unlock PGP private key", false),
+			Entry("a signing-only key cannot decrypt", "pgp", "pgp-secret",
+				map[string][]byte{"pgpKey": []byte(readPGPTestKey("signing-only.asc"))}, "usable for decryption", false),
+			Entry("mismatched public and private encryption key material is rejected", "pgp", "pgp-secret",
+				map[string][]byte{"pgpKey": []byte(readPGPTestKey("mismatched.asc"))}, "valid armored PGP private key", false),
+			Entry("the libsodium Secret is missing", "libsodium", "missing-secret", nil,
+				"while getting secret missing-secret", true),
+			Entry("libsodiumKey is missing", "libsodium", "libsodium-secret",
+				map[string][]byte{}, "missing key libsodiumKey", false),
+			Entry("the method is unknown", "unknown", "", nil, "unknown encryption method", false),
+		)
+
+		It("does not resolve a PGP Secret from another namespace", func() {
+			backupConfig.Spec.Encryption = BackupEncryptionConfig{
+				Method: "pgp", ExistingEncryptionSecretName: "pgp-secret",
+			}
+			Expect(fakeClient.Create(ctx, &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "pgp-secret", Namespace: "other-namespace"},
+				Data:       map[string][]byte{"pgpKey": []byte("public-key")},
+			})).To(Succeed())
+
+			_, err := backupConfig.PrefetchSecretsData(ctx, fakeClient)
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		})
+
+		It("resolves updated PGP data and Secret references without retaining the old passphrase", func() {
+			backupConfig.Spec.Encryption = BackupEncryptionConfig{
+				Method: "pgp", ExistingEncryptionSecretName: "pgp-secret",
+			}
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "pgp-secret", Namespace: namespace},
+				Data: map[string][]byte{
+					"pgpKey": []byte(protectedKey), "pgpKeyPassphrase": []byte(pgpTestPassphrase),
+				},
+			}
+			Expect(fakeClient.Create(ctx, secret)).To(Succeed())
+			original, err := backupConfig.PrefetchSecretsData(ctx, fakeClient)
+			Expect(err).NotTo(HaveOccurred())
+
+			secret.Data["pgpKey"] = []byte(privateKey)
+			delete(secret.Data, "pgpKeyPassphrase")
+			Expect(fakeClient.Update(ctx, secret)).To(Succeed())
+			updated, err := backupConfig.PrefetchSecretsData(ctx, fakeClient)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(updated.Spec.Encryption.EncryptionKeyData).To(Equal(privateKey))
+			Expect(updated.Spec.Encryption.EncryptionKeyPassphrase).To(BeEmpty())
+			Expect(original.Spec.Encryption.EncryptionKeyData).To(Equal(protectedKey))
+			Expect(original.Spec.Encryption.EncryptionKeyPassphrase).To(Equal(pgpTestPassphrase))
+
+			Expect(fakeClient.Create(ctx, &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "another-pgp-secret", Namespace: namespace},
+				Data:       map[string][]byte{"pgpKey": []byte("\n" + privateKey)},
+			})).To(Succeed())
+			backupConfig.Spec.Encryption.ExistingEncryptionSecretName = "another-pgp-secret"
+			updated, err = backupConfig.PrefetchSecretsData(ctx, fakeClient)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(updated.Spec.Encryption.EncryptionKeyData).To(Equal("\n" + privateKey))
+			Expect(updated.Spec.Encryption.EncryptionKeyPassphrase).To(BeEmpty())
+		})
+	})
+
 	Context("PrefetchSecretsData", func() {
 		var (
 			backupConfig  *BackupConfig
@@ -878,3 +1040,13 @@ var _ = Describe("BackupConfig Secrets", func() {
 		})
 	})
 })
+
+const pgpTestPassphrase = " passphrase\n "
+
+func readPGPTestKey(name string) string {
+	data, err := os.ReadFile("../../internal/testdata/pgp/" + name)
+	if err != nil {
+		panic(err)
+	}
+	return string(data)
+}
