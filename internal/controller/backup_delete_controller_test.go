@@ -126,4 +126,18 @@ var _ = Describe("BackupReconciler deletion retry", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(ctrl.Result{}))
 	})
+
+	It("should remove the finalizer of a read-only BackupConfig without cleaning up its storage", func() {
+		backupConfig := createBackupConfig("source", "default", 0, "", false)
+		backupConfig.Spec.ReadOnly = true
+		backupConfig.Finalizers = []string{v1beta1.BackupConfigFinalizerName}
+		fakeClient := setupFakeClient(backupConfig)
+
+		// No credentials are set up, so reaching WAL-G would fail before removing the finalizer
+		Expect(NewBackupDeletionController(fakeClient).deleteBackupConfig(ctx, client.ObjectKeyFromObject(backupConfig))).To(Succeed())
+
+		updated := &v1beta1.BackupConfig{}
+		Expect(fakeClient.Get(ctx, client.ObjectKeyFromObject(backupConfig), updated)).To(Succeed())
+		Expect(updated.Finalizers).NotTo(ContainElement(v1beta1.BackupConfigFinalizerName))
+	})
 })
