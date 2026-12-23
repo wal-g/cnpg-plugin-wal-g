@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -224,7 +225,8 @@ func (c *Client) unmarkBackupPermanent(ctx context.Context, backupName string) (
 	return c.newCmd(ctx, "backup-mark", "-i", backupName).Run()
 }
 
-// DeleteBackup deletes a backup and runs garbage collection using wal-g.
+// DeleteBackup deletes a backup using wal-g, then deletes WAL segments and leftover backup files
+// older than the oldest backup still in storage (see deleteBeforeOldestBackup).
 func (c *Client) DeleteBackup(ctx context.Context, backupName string) (*cmd.RunResult, error) {
 	logger := logr.FromContextOrDiscard(ctx)
 
@@ -249,19 +251,70 @@ func (c *Client) DeleteBackup(ctx context.Context, backupName string) (*cmd.RunR
 		err = nil
 	}
 
-	// Do not abort if error not-nil and try anyway to perform `wal-g delete garbage` anyway
-	gcResult, gcErr := c.newCmd(ctx, "delete", "garbage", "--confirm").Run()
-	if gcErr != nil {
-		// Actually errors on garbage collect do not block us from deleting backup
-		// So only logging them and not reporting them to caller
-		logger.Error(
-			gcErr, "Error while 'wal-g delete garbage'",
-			"stdout", gcResult.Stdout(), "stderr", gcResult.Stderr(),
-		)
-	}
+	// Do not abort if error not-nil and try anyway to clean up WAL segments
+	c.deleteBeforeOldestBackup(ctx)
 
 	return result, err
 }
+
+// deleteBeforeOldestBackup runs `wal-g delete before <oldest backup> --confirm`, where the oldest
+// backup is chosen among all backups in storage, permanent ones included. This deletes WAL segments
+// and leftover backup files older than that backup, and keeps WAL continuous from it to the latest one.
+//
+// Unlike `wal-g delete garbage`, which deletes everything older than the oldest non-permanent backup
+// except the WAL range of each permanent backup itself, this keeps the WAL between a permanent backup
+// and the next non-permanent one, so point-in-time recovery from the permanent backup stays possible.
+//
+// Errors do not block backup deletion, so they are only logged. If the oldest backup cannot be
+// determined, nothing is deleted.
+func (c *Client) deleteBeforeOldestBackup(ctx context.Context) {
+	logger := logr.FromContextOrDiscard(ctx)
+
+	backupsList, err := c.GetBackupsList(ctx)
+	if err != nil {
+		logger.Error(err, "Skipping WAL cleanup: cannot fetch backups list")
+		return
+	}
+
+	oldestBackup, err := findOldestBackup(backupsList)
+	if err != nil {
+		logger.Error(err, "Skipping WAL cleanup: cannot determine the oldest backup")
+		return
+	}
+	if oldestBackup == nil {
+		logger.Info("Skipping WAL cleanup: no backups left in storage")
+		return
+	}
+
+	result, err := c.newCmd(ctx, "delete", "before", oldestBackup.BackupName, "--confirm").Run()
+	if err != nil {
+		logger.Error(
+			err, fmt.Sprintf("Error while 'wal-g delete before %s'", oldestBackup.BackupName),
+			"stdout", result.Stdout(), "stderr", result.Stderr(),
+		)
+	}
+}
+
+// findOldestBackup returns the backup with the lowest start WAL segment, permanent or not.
+// This is the same order wal-g uses to compare backups and WAL segments in `wal-g delete before`.
+// Returns (nil, nil) if the list is empty.
+func findOldestBackup(backupList []BackupMetadata) (*BackupMetadata, error) {
+	var oldest *BackupMetadata
+	for i := range backupList {
+		walFileName := backupList[i].WalFileName
+		if !walFileNameRegexp.MatchString(walFileName) {
+			return nil, fmt.Errorf("backup %q has unexpected start WAL segment name %q",
+				backupList[i].BackupName, walFileName)
+		}
+		// Fixed-width uppercase hex: lexicographic order is timeline, then segment number order
+		if oldest == nil || walFileName < oldest.WalFileName {
+			oldest = &backupList[i]
+		}
+	}
+	return oldest, nil
+}
+
+var walFileNameRegexp = regexp.MustCompile(`^[0-9A-F]{24}$`)
 
 // DeleteAllBackupsAndWALsInStorage removes all backups and WAL segments from storage.
 func (c *Client) DeleteAllBackupsAndWALsInStorage(ctx context.Context) (*cmd.RunResult, error) {

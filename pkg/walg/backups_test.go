@@ -156,7 +156,8 @@ if [ "$1" = --config ]; then shift 2; fi
 case "$1 $2" in
   'backup-mark -i') printf '%s' "$WALG_TEST_UNMARK_ERROR" >&2; test -z "$WALG_TEST_UNMARK_ERROR" ;;
   'delete target') printf '%s' "$WALG_TEST_DELETE_ERROR" >&2; test -z "$WALG_TEST_DELETE_ERROR" ;;
-  'delete garbage') printf '%s' "$WALG_TEST_GC_ERROR" >&2; test -z "$WALG_TEST_GC_ERROR" ;;
+  'backup-list --detail') printf '%s' "$WALG_TEST_LIST_ERROR" >&2; printf '%s' "$WALG_TEST_BACKUP_LIST"; test -z "$WALG_TEST_LIST_ERROR" ;;
+  'delete before') printf '%s' "$WALG_TEST_CLEANUP_ERROR" >&2; test -z "$WALG_TEST_CLEANUP_ERROR" ;;
   *) exit 1 ;;
 esac
 `), 0700)).To(Succeed())
@@ -165,17 +166,35 @@ esac
 		GinkgoT().Setenv("TMPDIR", filepath.Join(dir, "missing"))
 	})
 
+	const (
+		permanentBackup = "base_000000010000000000000001"
+		regularBackup   = "base_000000010000000000000007"
+		newerBackup     = "base_000000020000000000000002"
+		regularList     = `[{"backup_name":"` + regularBackup + `","wal_file_name":"000000010000000000000007"},` +
+			`{"backup_name":"` + newerBackup + `","wal_file_name":"000000020000000000000002"}]`
+		permanentFirstList = `[{"backup_name":"` + regularBackup + `","wal_file_name":"000000010000000000000007"},` +
+			`{"backup_name":"` + permanentBackup + `","wal_file_name":"000000010000000000000001","is_permanent":true}]`
+	)
+
 	type testCase struct {
-		unmarkError string
-		deleteError string
-		gcError     string
+		unmarkError  string
+		deleteError  string
+		backupList   string
+		listError    string
+		cleanupError string
+		// cleanupTarget is the backup passed to `wal-g delete before`; empty means no cleanup is run
+		cleanupTarget string
+		// cleanupErrorLog means the WAL cleanup is expected to log an error
+		cleanupErrorLog bool
 	}
 
 	DescribeTable("deleting a backup",
 		func(tc testCase) {
 			GinkgoT().Setenv("WALG_TEST_UNMARK_ERROR", tc.unmarkError)
 			GinkgoT().Setenv("WALG_TEST_DELETE_ERROR", tc.deleteError)
-			GinkgoT().Setenv("WALG_TEST_GC_ERROR", tc.gcError)
+			GinkgoT().Setenv("WALG_TEST_BACKUP_LIST", tc.backupList)
+			GinkgoT().Setenv("WALG_TEST_LIST_ERROR", tc.listError)
+			GinkgoT().Setenv("WALG_TEST_CLEANUP_ERROR", tc.cleanupError)
 
 			result, err := NewClient(&Config{}).DeleteBackup(testCtx, backupName)
 
@@ -189,12 +208,14 @@ esac
 			calls, readErr := os.ReadFile(filepath.Join(dir, "calls"))
 			Expect(readErr).NotTo(HaveOccurred())
 			const configArgs = "--config\x00/etc/wal-g/empty.json\x00"
-			Expect(string(calls)).To(Equal(
-				configArgs + "backup-mark\x00-i\x00" + backupName + "\x00\n" +
-					configArgs + "delete\x00target\x00" + backupName + "\x00--confirm\x00\n" +
-					configArgs + "delete\x00garbage\x00--confirm\x00\n",
-			))
-			if (tc.unmarkError != "" && tc.unmarkError != missingMetadata) || tc.gcError != "" {
+			expectedCalls := configArgs + "backup-mark\x00-i\x00" + backupName + "\x00\n" +
+				configArgs + "delete\x00target\x00" + backupName + "\x00--confirm\x00\n" +
+				configArgs + "backup-list\x00--detail\x00--json\x00\n"
+			if tc.cleanupTarget != "" {
+				expectedCalls += configArgs + "delete\x00before\x00" + tc.cleanupTarget + "\x00--confirm\x00\n"
+			}
+			Expect(string(calls)).To(Equal(expectedCalls))
+			if (tc.unmarkError != "" && tc.unmarkError != missingMetadata) || tc.cleanupErrorLog {
 				Expect(logs.String()).To(ContainSubstring(`"level":"error"`))
 			} else {
 				Expect(logs.String()).NotTo(ContainSubstring(`"level":"error"`))
@@ -203,11 +224,15 @@ esac
 				Expect(logs.String()).To(ContainSubstring("Backup metadata is missing, attempting deletion"))
 			}
 		},
-		Entry("deletes a backup after unmarking", testCase{}),
-		Entry("accepts a backup already removed with its parent", testCase{unmarkError: missingMetadata, deleteError: missingBackup}),
-		Entry("attempts deletion when only metadata is missing", testCase{unmarkError: missingMetadata}),
-		Entry("continues after a metadata error for another backup", testCase{unmarkError: "object 'prefix/other/metadata.json' not found in storage"}),
-		Entry("preserves deletion errors despite unmark and garbage errors", testCase{unmarkError: "AccessDenied", deleteError: "Unable to delete permanent backup", gcError: "garbage failed"}),
-		Entry("does not fail deletion on garbage errors", testCase{gcError: "garbage failed"}),
+		Entry("deletes a backup after unmarking", testCase{backupList: regularList, cleanupTarget: regularBackup}),
+		Entry("accepts a backup already removed with its parent", testCase{unmarkError: missingMetadata, deleteError: missingBackup, backupList: regularList, cleanupTarget: regularBackup}),
+		Entry("attempts deletion when only metadata is missing", testCase{unmarkError: missingMetadata, backupList: regularList, cleanupTarget: regularBackup}),
+		Entry("continues after a metadata error for another backup", testCase{unmarkError: "object 'prefix/other/metadata.json' not found in storage", backupList: regularList, cleanupTarget: regularBackup}),
+		Entry("preserves deletion errors despite unmark and cleanup errors", testCase{unmarkError: "AccessDenied", deleteError: "Unable to delete permanent backup", backupList: regularList, cleanupError: "delete before failed", cleanupTarget: regularBackup, cleanupErrorLog: true}),
+		Entry("does not fail deletion on cleanup errors", testCase{backupList: regularList, cleanupError: "delete before failed", cleanupTarget: regularBackup, cleanupErrorLog: true}),
+		Entry("keeps WAL after the oldest backup when it is permanent", testCase{backupList: permanentFirstList, cleanupTarget: permanentBackup}),
+		Entry("skips cleanup when no backups are left", testCase{backupList: "[]"}),
+		Entry("skips cleanup when the backups list cannot be fetched", testCase{listError: "AccessDenied", cleanupErrorLog: true}),
+		Entry("skips cleanup when a start WAL segment cannot be ordered", testCase{backupList: `[{"backup_name":"base_x","wal_file_name":"ZZZZZZZZZZZZZZZZZZZZZZZZ"}]`, cleanupErrorLog: true}),
 	)
 })
