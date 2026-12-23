@@ -23,6 +23,7 @@ import (
 	cnpgv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -94,9 +95,85 @@ var _ = Describe("BackupDeletionController", func() {
 		err := controller.deleteWALGBackup(testCtx, client.ObjectKey{Namespace: "default", Name: "missing-backup"})
 		Expect(err).NotTo(HaveOccurred())
 	})
+
+	It("reports ErrBackupSecretsPrefetch with the backup key when CustomCA is missing ca.crt", func() {
+		backupConfig, s3Secret := createTestBackupConfig("test-backupconfig", "default")
+		backupConfig.Spec.Storage.S3.CustomCA = &v1beta1.CustomCAReference{
+			Kind: "ConfigMap",
+			Name: "custom-ca",
+			Key:  "ca.crt",
+		}
+		caCM := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "custom-ca",
+				Namespace: "default",
+			},
+			Data: map[string]string{},
+		}
+		backup := deletingBackupWithFinalizer("missing-ca-backup", "base_000000010000000100000001")
+		backup.Labels = map[string]string{v1beta1.BackupPgVersionLabelName: "17"}
+		backup.Annotations = map[string]string{v1beta1.BackupAllDependentsAnnotationName: ""}
+
+		fakeClient := setupFakeBackupClient(backupConfig, s3Secret, caCM, backup)
+		controller := NewBackupDeletionController(fakeClient)
+
+		err := controller.deleteWALGBackup(testCtx, client.ObjectKeyFromObject(backup))
+		Expect(err).To(MatchError(ErrBackupSecretsPrefetch))
+		Expect(err.Error()).To(ContainSubstring("default/missing-ca-backup"))
+		Expect(err.Error()).To(ContainSubstring("ca.crt"))
+		Expect(err.Error()).NotTo(ContainSubstring("deletionQueues"))
+
+		stored := &cnpgv1.Backup{}
+		Expect(fakeClient.Get(testCtx, client.ObjectKeyFromObject(backup), stored)).To(Succeed())
+		Expect(stored.Finalizers).To(ContainElement(v1beta1.BackupFinalizerName))
+	})
 })
 
 var _ = Describe("BackupReconciler deletion retry", func() {
+	It("retries promptly when CustomCA is missing ca.crt and recovers after ca.crt is restored", func() {
+		testCtx := context.Background()
+		cluster := createTestCluster("test-cluster", "default")
+		backupConfig, s3Secret := createTestBackupConfig("test-backupconfig", "default")
+		backupConfig.Spec.Storage.S3.CustomCA = &v1beta1.CustomCAReference{
+			Kind: "ConfigMap",
+			Name: "custom-ca",
+			Key:  "ca.crt",
+		}
+		caCM := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "custom-ca",
+				Namespace: "default",
+			},
+			Data: map[string]string{},
+		}
+		backup := deletingBackupWithFinalizer("deleting-backup-missing-ca", "base_000000010000000100000001")
+		backup.Labels = map[string]string{v1beta1.BackupPgVersionLabelName: "17"}
+		backup.Annotations = map[string]string{v1beta1.BackupAllDependentsAnnotationName: ""}
+
+		fakeClient := setupFakeBackupClient(backupConfig, s3Secret, caCM, backup, cluster)
+		reconciler := &BackupReconciler{
+			Client:             fakeClient,
+			Scheme:             fakeClient.Scheme(),
+			DeletionController: NewBackupDeletionController(fakeClient),
+		}
+
+		// Missing ca.crt triggers a short requeue instead of waiting DeletionRetryInterval.
+		result, err := reconciler.Reconcile(testCtx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(backup)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(DeletionPrefetchRetryInterval))
+		Expect(result.RequeueAfter).To(BeNumerically("<", DeletionRetryInterval))
+
+		stored := &cnpgv1.Backup{}
+		Expect(fakeClient.Get(testCtx, client.ObjectKeyFromObject(backup), stored)).To(Succeed())
+		Expect(stored.Finalizers).To(ContainElement(v1beta1.BackupFinalizerName))
+
+		// Once ca.crt is restored, EnqueueBackupDeletion succeeds without a prefetch error.
+		caCM.Data["ca.crt"] = "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"
+		Expect(fakeClient.Update(testCtx, caCM)).To(Succeed())
+
+		Expect(reconciler.DeletionController.EnqueueBackupDeletion(testCtx, stored)).To(Succeed())
+	})
+
 	It("requeues a Backup that is being deleted so a failed or postponed deletion is retried", func() {
 		testCtx := context.Background()
 		cluster := createTestCluster("test-cluster", "default")

@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -87,6 +88,12 @@ func (r *BackupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 		// Handle backup deletion in background, because cleaning physical backup could take long time
 		if err := r.DeletionController.EnqueueBackupDeletion(ctx, backup); err != nil {
+			if errors.Is(err, ErrBackupSecretsPrefetch) {
+				logger.Error(err, "Cannot prefetch backup storage secrets or CA, retrying", "requeueAfter", DeletionPrefetchRetryInterval)
+				return ctrl.Result{
+					RequeueAfter: DeletionPrefetchRetryInterval,
+				}, nil
+			}
 			logger.Error(err, "Cannot process backup deletion, requeing in 3 minutes")
 			return ctrl.Result{
 				RequeueAfter: 3 * time.Minute,

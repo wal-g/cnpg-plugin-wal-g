@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
@@ -38,11 +39,20 @@ const (
 	// (e.g. because of dependent backups) is retried instead of being left stuck.
 	DeletionRetryInterval time.Duration = DeletionRequestTimeout + time.Minute
 
+	// DeletionPrefetchRetryInterval is how soon BackupReconciler retries a Backup deletion
+	// when prefetching storage credentials or CustomCA data fails (for example, a missing
+	// ca.crt key in the referenced ConfigMap).
+	DeletionPrefetchRetryInterval time.Duration = 30 * time.Second
+
 	// FinalizerUpdateTimeout bounds the API call that removes the cleanup finalizer once the
 	// physical backup is gone. It does not share DeletionRequestTimeout: a WAL-G deletion
 	// that uses up most of that timeout must still be able to remove the finalizer.
 	FinalizerUpdateTimeout time.Duration = 30 * time.Second
 )
+
+// ErrBackupSecretsPrefetch marks failures while loading storage credentials or CustomCA data
+// required for physical backup cleanup.
+var ErrBackupSecretsPrefetch = errors.New("backup storage secrets prefetch failed")
 
 // DeletionRequest represents a request to delete a resource
 type DeletionRequest struct {
@@ -127,6 +137,12 @@ func (b *BackupDeletionController) EnqueueBackupDeletion(ctx context.Context, ba
 	}
 
 	backupKey := client.ObjectKeyFromObject(backup)
+
+	if shouldPrefetchForBackupDeletion(backup, backupConfig) {
+		if _, err := backupConfig.PrefetchSecretsData(ctx, b.Client); err != nil {
+			return fmt.Errorf("%w: while prefetching backup secrets data for backup %v: %w", ErrBackupSecretsPrefetch, backupKey, err)
+		}
+	}
 
 	// Create queue key from BackupConfig namespace and name
 	queueKey := backupConfig.Namespace + "/" + backupConfig.Name
@@ -304,7 +320,7 @@ func (b *BackupDeletionController) deleteWALGBackup(ctx context.Context, backupK
 
 	backupConfigWithSecrets, err := backupConfig.PrefetchSecretsData(ctx, b)
 	if err != nil {
-		return fmt.Errorf("while prefetching backup secrets data for backup %v: %w", b, err)
+		return fmt.Errorf("%w: while prefetching backup secrets data for backup %v: %w", ErrBackupSecretsPrefetch, backupKey, err)
 	}
 
 	// Check if deletion management is disabled for individual backups
@@ -337,6 +353,31 @@ func removeBackupFinalizerDetached(ctx context.Context, backup *cnpgv1.Backup, c
 	finalizerCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), FinalizerUpdateTimeout)
 	defer cancel()
 	return removeBackupFinalizer(finalizerCtx, backup, c)
+}
+
+func shouldPrefetchForBackupDeletion(backup *cnpgv1.Backup, backupConfig *v1beta1.BackupConfig) bool {
+	if backup.Labels == nil || backup.Annotations == nil {
+		return false
+	}
+	if backup.Annotations[v1beta1.BackupAllDependentsAnnotationName] != "" {
+		return false
+	}
+	if !containsString(backup.Finalizers, v1beta1.BackupFinalizerName) {
+		return false
+	}
+	if backup.Status.BackupID == "" {
+		return false
+	}
+	if backupConfig.Spec.Retention.IgnoreForBackupDeletion {
+		return false
+	}
+	writableCondition, writableCondFound := lo.Find(backupConfig.Status.Conditions, func(c metav1.Condition) bool {
+		return c.Type == v1beta1.ConditionTypeStorageWritable
+	})
+	if writableCondFound && writableCondition.Status == metav1.ConditionFalse {
+		return false
+	}
+	return true
 }
 
 func removeBackupFinalizer(ctx context.Context, backup *cnpgv1.Backup, client client.Client) error {
