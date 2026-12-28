@@ -18,9 +18,11 @@ limitations under the License.
 package cmd
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"syscall"
@@ -87,23 +89,60 @@ func (c Builder) envsList() []string {
 	return envsList
 }
 
-// Run executes a command with context, awaits completion and returnes result
-func (c Builder) Run() (result *RunResult, err error) {
-	logger := logr.FromContextOrDiscard(c.ctx).WithValues("entrypoint", c.name, "args", c.args)
+// Run executes a command and captures its output.
+func (c Builder) Run() (*RunResult, error) {
+	var stdout, stderr bytes.Buffer
+	result, err := c.run(&stdout, &stderr)
+	result.stdout = stdout.Bytes()
+	result.stderr = stderr.Bytes()
+	return result, err
+}
 
-	result = &RunResult{
-		stdout: make([]byte, 0),
-		stderr: make([]byte, 0),
-		state:  nil,
+// RunWithBackgroundChildren captures bounded text diagnostics without waiting
+// for descendants to close their inherited stdout and stderr.
+func (c Builder) RunWithBackgroundChildren() (*RunResult, error) {
+	stdout, finishStdout := c.outputPipe()
+	stderr, finishStderr := c.outputPipe()
+	result, err := c.run(stdout, stderr)
+	result.stdout = finishStdout()
+	result.stderr = finishStderr()
+	return result, err
+}
+
+func (c Builder) outputPipe() (io.Writer, func() []byte) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		logr.FromContextOrDiscard(c.ctx).Error(err, "Cannot capture subprocess output")
+		return nil, func() []byte { return nil }
 	}
 
+	captured := make(chan []byte, 1)
+	go func() {
+		defer r.Close()
+		// Stop at the end marker or 64 KiB, whichever comes first.
+		data, _ := bufio.NewReaderSize(r, 64*1024).ReadSlice(0)
+		captured <- bytes.TrimSuffix(data, []byte{0})
+		// Keep the pipe writable for wal-prefetch without retaining its output.
+		_, _ = io.Copy(io.Discard, r)
+	}()
+
+	return w, func() []byte {
+		// Queue a NUL after the command's text so the reader collects pending
+		// diagnostics even if a descendant keeps the pipe open.
+		_, _ = w.Write([]byte{0})
+		_ = w.Close()
+		return <-captured
+	}
+}
+
+func (c Builder) run(stdout, stderr io.Writer) (*RunResult, error) {
+	logger := logr.FromContextOrDiscard(c.ctx).WithValues("entrypoint", c.name, "args", c.args)
+	result := &RunResult{}
 	cmd := exec.CommandContext(c.ctx, c.name, c.args...)
 	cmd.Env = os.Environ()
 	cmd.Env = append(cmd.Env, c.envsList()...)
-
-	var stdoutBuf, stderrBuf bytes.Buffer
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	cmdExitSubscription, err := startAndSubscribe(cmd)
 	if err != nil {
@@ -114,10 +153,8 @@ func (c Builder) Run() (result *RunResult, err error) {
 	logger.V(1).Info("Starting subprocess")
 
 	cmdWaitStatus, err := wait(logr.NewContext(c.ctx, logger), cmdExitSubscription)
-	_ = cmd.Wait() // runnning explicit cmd.Wait to finish stdout/stderr piping && do resources cleanup
+	_ = cmd.Wait() // Release resources after the reaper collected the exit status.
 
-	result.stdout = stdoutBuf.Bytes()
-	result.stderr = stderrBuf.Bytes()
 	result.state = &ProcessState{
 		pid:    cmd.Process.Pid,
 		status: cmdWaitStatus,

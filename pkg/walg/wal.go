@@ -44,7 +44,8 @@ func (c *Client) WALPush(ctx context.Context, sourceFileName string) (*cmd.RunRe
 func (c *Client) WALFetch(ctx context.Context, sourceWalName, destinationFileName string) (*cmd.RunResult, error) {
 	logger := logr.FromContextOrDiscard(ctx)
 
-	result, err := c.newCmd(ctx, "wal-fetch", sourceWalName, destinationFileName).Run()
+	// wal-prefetch inherits both output streams and can outlive wal-fetch.
+	result, err := c.newCmd(ctx, "wal-fetch", sourceWalName, destinationFileName).RunWithBackgroundChildren()
 
 	if err != nil {
 		logger.Error(
