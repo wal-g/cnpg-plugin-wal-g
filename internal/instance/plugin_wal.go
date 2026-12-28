@@ -139,7 +139,12 @@ func (w WALServiceImplementation) Restore(
 	}
 
 	walgClient := walg.NewClientFromBackupConfig(backupConfig, pgMajorVersion)
-	result, err := walgClient.WALFetch(childrenCtx, request.SourceWalName, request.DestinationFileName)
+	result, err := walgClient.WALFetchWithMode(
+		childrenCtx,
+		request.SourceWalName,
+		request.DestinationFileName,
+		request.GetMode(),
+	)
 
 	logger = logger.WithValues("stdout", string(result.Stdout()), "stderr", string(result.Stderr()))
 

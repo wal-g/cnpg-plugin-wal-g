@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/cloudnative-pg/cnpg-i/pkg/wal"
 	"github.com/go-logr/logr"
 	"github.com/wal-g/cnpg-plugin-wal-g/internal/util/cmd"
 )
@@ -42,9 +43,25 @@ func (c *Client) WALPush(ctx context.Context, sourceFileName string) (*cmd.RunRe
 // WALFetch restores a WAL segment from object storage using wal-g.
 // Returns the RunResult so callers can inspect the exit code (e.g. 74 = WAL not found).
 func (c *Client) WALFetch(ctx context.Context, sourceWalName, destinationFileName string) (*cmd.RunResult, error) {
+	return c.WALFetchWithMode(ctx, sourceWalName, destinationFileName, wal.WALRestoreRequest_MODE_UNSPECIFIED)
+}
+
+// WALFetchWithMode restores a WAL segment using the requested restore mode.
+// Only MODE_REWIND overrides the configured download concurrency.
+func (c *Client) WALFetchWithMode(
+	ctx context.Context,
+	sourceWalName, destinationFileName string,
+	mode wal.WALRestoreRequest_Mode,
+) (*cmd.RunResult, error) {
 	logger := logr.FromContextOrDiscard(ctx)
 
-	result, err := c.newCmd(ctx, "wal-fetch", sourceWalName, destinationFileName).Run()
+	command := c.newCmd(ctx, "wal-fetch", sourceWalName, destinationFileName)
+	if mode == wal.WALRestoreRequest_MODE_REWIND {
+		// Disable prefetch so WAL-G cannot move files in PGDATA while pg_rewind processes them.
+		command = command.WithEnv(map[string]string{"WALG_DOWNLOAD_CONCURRENCY": "1"})
+	}
+
+	result, err := command.Run()
 
 	if err != nil {
 		logger.Error(
