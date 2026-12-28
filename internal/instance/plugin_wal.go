@@ -139,7 +139,7 @@ func (w WALServiceImplementation) Restore(
 	}
 
 	walgClient := walg.NewClientFromBackupConfig(backupConfig, pgMajorVersion)
-	result, err := walgClient.WALFetch(
+	result, err := walgClient.WALFetchWithMode(
 		childrenCtx,
 		request.SourceWalName,
 		request.DestinationFileName,

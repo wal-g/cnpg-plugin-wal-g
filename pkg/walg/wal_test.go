@@ -62,10 +62,17 @@ esac
 		client = NewClient(&Config{WalgDownloadConcurrency: 8})
 	})
 
+	It("preserves configured download concurrency when called without a mode", func() {
+		dest := filepath.Join(dir, "wal")
+		_, err := client.WALFetch(testCtx, "segment", dest)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(os.ReadFile(dest)).To(Equal([]byte("8")))
+	})
+
 	DescribeTable("download concurrency", func(mode wal.WALRestoreRequest_Mode, configured int, want string) {
 		client.Config().WalgDownloadConcurrency = configured
 		dest := filepath.Join(dir, "wal")
-		_, err := client.WALFetch(testCtx, "segment", dest, mode)
+		_, err := client.WALFetchWithMode(testCtx, "segment", dest, mode)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(os.ReadFile(dest)).To(Equal([]byte(want)))
 		Expect(client.Config().WalgDownloadConcurrency).To(Equal(configured))
@@ -79,7 +86,7 @@ esac
 	expectRecovery := func(source string) {
 		GinkgoHelper()
 		dest := filepath.Join(dir, source)
-		_, err := client.WALFetch(testCtx, source, dest, wal.WALRestoreRequest_MODE_RECOVERY)
+		_, err := client.WALFetchWithMode(testCtx, source, dest, wal.WALRestoreRequest_MODE_RECOVERY)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(os.ReadFile(dest)).To(Equal([]byte("8")))
 	}
@@ -92,7 +99,7 @@ esac
 		done := make(chan error, 1)
 		go func() {
 			defer close(done)
-			_, err := client.WALFetch(rewindCtx, "wait", rewind, wal.WALRestoreRequest_MODE_REWIND)
+			_, err := client.WALFetchWithMode(rewindCtx, "wait", rewind, wal.WALRestoreRequest_MODE_REWIND)
 			done <- err
 		}()
 		DeferCleanup(func() {
@@ -108,7 +115,7 @@ esac
 
 	DescribeTable("propagates rewind errors without affecting recovery", func(source string, code int) {
 		dest := filepath.Join(dir, "wal")
-		result, err := client.WALFetch(testCtx, source, dest, wal.WALRestoreRequest_MODE_REWIND)
+		result, err := client.WALFetchWithMode(testCtx, source, dest, wal.WALRestoreRequest_MODE_REWIND)
 		Expect(err).To(HaveOccurred())
 		Expect(result.State().ExitCode()).To(Equal(code))
 		Expect(os.ReadFile(dest)).To(Equal([]byte("1")))

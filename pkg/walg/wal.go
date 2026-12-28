@@ -42,7 +42,13 @@ func (c *Client) WALPush(ctx context.Context, sourceFileName string) (*cmd.RunRe
 
 // WALFetch restores a WAL segment from object storage using wal-g.
 // Returns the RunResult so callers can inspect the exit code (e.g. 74 = WAL not found).
-func (c *Client) WALFetch(
+func (c *Client) WALFetch(ctx context.Context, sourceWalName, destinationFileName string) (*cmd.RunResult, error) {
+	return c.WALFetchWithMode(ctx, sourceWalName, destinationFileName, wal.WALRestoreRequest_MODE_UNSPECIFIED)
+}
+
+// WALFetchWithMode restores a WAL segment using the requested restore mode.
+// Only MODE_REWIND overrides the configured download concurrency.
+func (c *Client) WALFetchWithMode(
 	ctx context.Context,
 	sourceWalName, destinationFileName string,
 	mode wal.WALRestoreRequest_Mode,
