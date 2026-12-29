@@ -106,6 +106,12 @@ func (v *BackupConfigCustomValidator) validateBackupConfig(backupconfig *v1beta1
 		}
 	}
 
+	retention := backupconfig.Spec.Retention
+	if retention.PreserveRecoveryWindow && (retention.DeleteBackupsAfter == "" || retention.IgnoreForBackupDeletion) {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "retention", "preserveRecoveryWindow"),
+			"requires deleteBackupsAfter and managed backup deletion"))
+	}
+
 	if len(allErrs) == 0 {
 		return allWarnings, nil
 	}
