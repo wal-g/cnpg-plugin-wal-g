@@ -31,6 +31,34 @@ This plugin adds backup and restore functionality to [CloudNativePG](https://clo
 - [x] Monitoring
 - [x] `BackupConfig` Status displaying for last recoverability point, last successful backup, storage consumption
 
+### PITR recovery window
+
+To keep a backup for point-in-time recovery at the start of the retention
+window, set these fields in the `BackupConfig`:
+
+```yaml
+spec:
+  retention:
+    deleteBackupsAfter: 14d
+    minBackupsToKeep: 4
+    preserveRecoveryWindow: true
+```
+
+The option defaults to `false`. Set `target: primary` in the `ScheduledBackup`
+spec. Use a separate archive prefix and let the operator manage deletions.
+Keep storage lifecycle rules and manual cleanup away from this prefix.
+
+For each PostgreSQL major version, automatic cleanup keeps the latest
+non-permanent backup that finished strictly before the cutoff, its ancestors,
+all newer backups, and permanent backups. The minimum applies to completed
+non-permanent full backups. A pass removes only backups without children.
+
+Cleanup waits for a completed primary backup that started at or after the
+cutoff. It also requires a matching catalog and one healthy WAL timeline
+with no reported gaps. Monitor storage use when cleanup waits. These checks
+cannot detect every missing or damaged file. Test a restore at the cutoff
+after cleanup. Avoid concurrent changes to the archive during retention.
+
 ## Dependencies
 
 - [Kubernetes](https://kubernetes.io/releases/) version 1.28 or higher

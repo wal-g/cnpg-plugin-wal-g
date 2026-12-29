@@ -224,6 +224,12 @@ spec:
                     maximum: 99
                     minimum: 0
                     type: integer
+                  preserveRecoveryWindow:
+                    default: false
+                    description: |-
+                      PreserveRecoveryWindow protects the backup and WAL needed at the
+                      DeleteBackupsAfter cutoff during automatic retention cleanup.
+                    type: boolean
                 type: object
               storage:
                 description: Backups storage configuration

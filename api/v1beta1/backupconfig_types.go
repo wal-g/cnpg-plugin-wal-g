@@ -292,6 +292,12 @@ type BackupRetentionConfig struct {
 	// +kubebuilder:validation:Pattern=^[1-9][0-9]*[dwmh]$
 	// +optional
 	DeleteBackupsAfter string `json:"deleteBackupsAfter,omitempty"`
+
+	// PreserveRecoveryWindow protects the backup and WAL needed at the
+	// DeleteBackupsAfter cutoff during automatic retention cleanup.
+	// +kubebuilder:default:=false
+	// +optional
+	PreserveRecoveryWindow bool `json:"preserveRecoveryWindow,omitempty"`
 }
 
 // BackupConfigPhase represents the overall phase of a BackupConfig

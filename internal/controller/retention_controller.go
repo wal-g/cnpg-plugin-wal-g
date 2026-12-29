@@ -12,6 +12,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/samber/lo"
 	v1beta1 "github.com/wal-g/cnpg-plugin-wal-g/api/v1beta1"
+	"github.com/wal-g/cnpg-plugin-wal-g/pkg/walg"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -22,6 +23,7 @@ import (
 type RetentionController struct {
 	checkInterval time.Duration
 	client        client.Client
+	newWALClient  func(*v1beta1.BackupConfigWithSecrets, int) statusWALClient
 }
 
 // NewRetentionController creates a new RetentionController
@@ -29,6 +31,9 @@ func NewRetentionController(client client.Client, checkInterval time.Duration) *
 	return &RetentionController{
 		checkInterval: checkInterval,
 		client:        client,
+		newWALClient: func(config *v1beta1.BackupConfigWithSecrets, pgVersion int) statusWALClient {
+			return walg.NewClientFromBackupConfig(config, pgVersion)
+		},
 	}
 }
 
@@ -108,12 +113,13 @@ func (r *RetentionController) runRetentionForBackupConfig(
 	var relevantBackups []cnpgv1.Backup
 	for i := range backupList.Items {
 		backup := backupList.Items[i].DeepCopy()
-		if len(backup.OwnerReferences) == 0 || backup.DeletionTimestamp != nil {
+		if len(backup.OwnerReferences) == 0 || (backup.DeletionTimestamp != nil && !backupConfig.Spec.Retention.PreserveRecoveryWindow) {
 			continue
 		}
 
 		if lo.ContainsBy(backup.OwnerReferences, func(ref metav1.OwnerReference) bool {
-			return ref.Kind == v1beta1.BackupConfigKind && ref.Name == backupConfig.Name
+			return ref.Kind == v1beta1.BackupConfigKind && ref.Name == backupConfig.Name &&
+				(!backupConfig.Spec.Retention.PreserveRecoveryWindow || ref.UID == backupConfig.UID)
 		}) {
 			relevantBackups = append(relevantBackups, *backup)
 		}
@@ -132,7 +138,19 @@ func (r *RetentionController) runRetentionForBackupConfig(
 
 	// Delete Backup resources
 	for i := range backupsToDelete {
-		if err := r.client.Delete(ctx, &backupsToDelete[i]); err != nil {
+		backup := &backupsToDelete[i]
+		var options []client.DeleteOption
+		if backupConfig.Spec.Retention.PreserveRecoveryWindow {
+			latest := &v1beta1.BackupConfig{}
+			if err := r.client.Get(ctx, client.ObjectKeyFromObject(backupConfig), latest); err != nil {
+				return err
+			}
+			if latest.UID != backupConfig.UID || latest.Generation != backupConfig.Generation || latest.DeletionTimestamp != nil {
+				return fmt.Errorf("backup configuration changed during retention planning")
+			}
+			options = append(options, client.Preconditions{UID: &backup.UID, ResourceVersion: &backup.ResourceVersion})
+		}
+		if err := r.client.Delete(ctx, backup, options...); err != nil {
 			logger.Error(err, "failed to delete Backup resource")
 		} else {
 			logger.Info("Successfully deleted Backup resource", "backupName", backupsToDelete[i].Name)
@@ -194,6 +212,12 @@ func (r *RetentionController) getBackupsToDelete(
 		}
 	}
 
+	if retention.PreserveRecoveryWindow && len(backupsToDelete) > 0 {
+		if retention.IgnoreForBackupDeletion {
+			return nil, fmt.Errorf("recovery window protection requires managed backup deletion")
+		}
+		return r.protectRecoveryWindow(ctx, backupConfig, backupsToDelete, backupList, *retentionThreshold)
+	}
 	return backupsToDelete, nil
 }
 
